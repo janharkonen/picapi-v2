@@ -1,11 +1,12 @@
 // Command picapi serves objects from an S3-compatible bucket over HTTP.
 // Every request is fetched from the bucket and streamed to the client;
-// nothing is cached.
+// nothing is cached. BG* URL parameters expand or crop images on the way.
 package main
 
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -37,11 +38,17 @@ func main() {
 	log.Fatal(r.Run(addr))
 }
 
-// serveObject streams the object named by the request path from the bucket.
+// serveObject streams the object named by the request path from the bucket, or
+// sends a transformed image if the URL has BG* parameters.
 func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	key := strings.TrimPrefix(c.Param("key"), "/")
 	if key == "" {
 		c.String(http.StatusNotFound, "not found")
+		return
+	}
+	ops, err := parseBackground(c.Request.URL.RawQuery)
+	if err != nil {
+		c.String(http.StatusBadRequest, err.Error())
 		return
 	}
 	obj, err := client.GetObject(c.Request.Context(), &s3.GetObjectInput{
@@ -62,6 +69,11 @@ func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	}
 	defer obj.Body.Close()
 
+	if len(ops) > 0 {
+		serveTransformed(c, key, obj.Body, ops)
+		return
+	}
+
 	headers := map[string]string{}
 	if obj.ETag != nil {
 		headers["ETag"] = *obj.ETag
@@ -75,6 +87,24 @@ func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 		headers["Content-Length"] = strconv.FormatInt(length, 10)
 	}
 	c.DataFromReader(http.StatusOK, length, aws.ToString(obj.ContentType), obj.Body, headers)
+}
+
+// serveTransformed applies ops to the image in body and sends the result.
+func serveTransformed(c *gin.Context, key string, body io.Reader, ops []bgOp) {
+	data, contentType, err := transformImage(body, ops)
+	switch {
+	case err == nil:
+		c.Data(http.StatusOK, contentType, data)
+	case errors.Is(err, errTooLarge):
+		c.String(http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, errUnsupported):
+		c.String(http.StatusUnsupportedMediaType, err.Error())
+	default:
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("transform %q: %v", key, err)
+		}
+		c.String(http.StatusBadGateway, "storage error")
+	}
 }
 
 func mustEnv(name string) string {

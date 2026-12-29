@@ -1,0 +1,207 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/gin-gonic/gin"
+)
+
+var (
+	red   = color.RGBA{255, 0, 0, 255}
+	blue  = color.RGBA{0, 0, 255, 255}
+	white = backgrounds["white"]
+	black = backgrounds["black"]
+	grey  = defaultBackground
+)
+
+// testImage is 200x100: red on the left half and blue on the right half.
+func testImage() *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	draw.Draw(img, img.Bounds(), image.NewUniform(blue), image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(0, 0, 100, 100), image.NewUniform(red), image.Point{}, draw.Src)
+	return img
+}
+
+func encodePNG(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestBackground(t *testing.T) {
+	type pixels map[image.Point]color.RGBA
+	source := encodePNG(t, testImage())
+	for _, tt := range []struct {
+		query         string
+		width, height int
+		pixels        pixels
+	}{
+		{"BG=115", 230, 115, pixels{{14, 50}: grey, {15, 50}: red, {214, 50}: blue, {215, 50}: grey, {100, 6}: grey, {100, 7}: red}},
+		{"BGw=200&BGh=125", 400, 125, pixels{{99, 60}: grey, {100, 60}: red, {299, 60}: blue, {300, 60}: grey, {200, 11}: grey, {200, 12}: blue}},
+		{"BGc=white&BGw=200&BGh=125", 400, 125, pixels{{0, 0}: white, {399, 124}: white, {150, 60}: red}},
+		{"BGc=black&BG=200", 400, 200, pixels{{0, 0}: black}},
+		{"BGc=pink&BG=200", 400, 200, pixels{{0, 0}: grey}},
+		{"BGw=90&BGh=20", 180, 20, pixels{{0, 0}: red, {89, 0}: red, {90, 0}: blue, {179, 19}: blue}},
+		{"BGl=150", 300, 100, pixels{{99, 0}: grey, {100, 0}: red, {299, 0}: blue}},
+		{"BGr=150", 300, 100, pixels{{0, 0}: red, {199, 0}: blue, {200, 0}: grey}},
+		{"BGt=150", 200, 150, pixels{{0, 49}: grey, {0, 50}: red, {0, 149}: red}},
+		{"BGb=150", 200, 150, pixels{{0, 0}: red, {0, 99}: red, {0, 100}: grey}},
+		{"BGl=50", 100, 100, pixels{{0, 0}: blue}},
+		{"BGr=50", 100, 100, pixels{{99, 0}: red}},
+		// Parameters apply in URL order, and a color only to what follows it.
+		{"BGl=150&BGc=white&BGr=200", 600, 100, pixels{{0, 0}: grey, {100, 0}: red, {299, 0}: blue, {300, 0}: white}},
+		{"BG=110&BGc=white", 220, 110, pixels{{0, 0}: grey}},
+		// What was cropped away does not come back.
+		{"BGl=50&BGl=200", 200, 100, pixels{{99, 0}: grey, {100, 0}: blue}},
+		{"BG=0.0001", 1, 1, nil},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			ops, err := parseBackground(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, contentType, err := transformImage(bytes.NewReader(source), ops)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if contentType != "image/png" {
+				t.Errorf("content type %q", contentType)
+			}
+			img, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := img.Bounds(); b.Dx() != tt.width || b.Dy() != tt.height {
+				t.Fatalf("size %dx%d, want %dx%d", b.Dx(), b.Dy(), tt.width, tt.height)
+			}
+			for p, want := range tt.pixels {
+				if got := color.RGBAModel.Convert(img.At(p.X, p.Y)); got != want {
+					t.Errorf("pixel %v is %v, want %v", p, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTransparencyIsKept(t *testing.T) {
+	data, _, err := transformImage(bytes.NewReader(encodePNG(t, image.NewNRGBA(image.Rect(0, 0, 10, 10)))),
+		[]bgOp{{"BGl", 200, white}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, a := img.At(9, 0).RGBA(); a != 0xFFFF {
+		t.Error("padding is not opaque")
+	}
+	if _, _, _, a := img.At(10, 0).RGBA(); a != 0 {
+		t.Error("transparent pixels were filled")
+	}
+}
+
+func TestJPEGOrientation(t *testing.T) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, testImage(), &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatal(err)
+	}
+	// Orientation 6: turn 90° clockwise, so the red left half ends up on top.
+	exif := []byte("Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00")
+	segment := binary.BigEndian.AppendUint16([]byte{0xFF, 0xE1}, uint16(len(exif)+2))
+	source := append([]byte{0xFF, 0xD8}, segment...)
+	source = append(source, exif...)
+	source = append(source, buf.Bytes()[2:]...)
+
+	data, contentType, err := transformImage(bytes.NewReader(source), []bgOp{{"BGt", 150, white}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contentType != "image/jpeg" {
+		t.Errorf("content type %q", contentType)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != 100 || b.Dy() != 300 {
+		t.Fatalf("size %v, want 100x300", b.Size())
+	}
+	for y, want := range map[int]color.RGBA{50: white, 150: red, 250: blue} {
+		r, g, b, _ := img.At(50, y).RGBA()
+		near := func(got uint32, want uint8) bool { return max(int(got>>8), int(want))-min(int(got>>8), int(want)) < 8 }
+		if !near(r, want.R) || !near(g, want.G) || !near(b, want.B) {
+			t.Errorf("pixel at y=%d is %v, want about %v", y, img.At(50, y), want)
+		}
+	}
+}
+
+func TestServeObject(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	source := encodePNG(t, testImage())
+	bucket := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bucket/pic.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Write(source)
+		case "/bucket/notes.txt":
+			w.Write([]byte("hello"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`<Error><Code>NoSuchKey</Code></Error>`))
+		}
+	}))
+	defer bucket.Close()
+	client := s3.New(s3.Options{
+		BaseEndpoint: aws.String(bucket.URL),
+		Region:       "auto",
+		Credentials:  credentials.NewStaticCredentialsProvider("id", "secret", ""),
+		UsePathStyle: true,
+	})
+	r := gin.New()
+	r.GET("/*key", func(c *gin.Context) { serveObject(c, client, "bucket") })
+
+	for _, tt := range []struct {
+		url       string
+		status    int
+		unchanged bool
+	}{
+		{"/pic.png", 200, true},
+		{"/pic.png?utm_source=x", 200, true},
+		{"/pic.png?BGc=white", 200, true},
+		{"/pic.png?BG=115", 200, false},
+		{"/pic.png?BG=", 400, false},
+		{"/pic.png?BG=0", 400, false},
+		{"/pic.png?BG=-10", 400, false},
+		{"/pic.png?BG=NaN", 400, false},
+		{"/pic.png?BGw=Inf", 400, false},
+		{"/pic.png?BG=abc", 400, false},
+		{"/pic.png?BG=10000", 422, false},
+		{"/notes.txt?BG=115", 415, false},
+		{"/missing.png?BG=115", 404, false},
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", tt.url, nil))
+		if w.Code != tt.status {
+			t.Errorf("%s: status %d, want %d (%s)", tt.url, w.Code, tt.status, w.Body)
+		}
+		if w.Code == 200 && bytes.Equal(w.Body.Bytes(), source) != tt.unchanged {
+			t.Errorf("%s: unchanged = %v, want %v", tt.url, !tt.unchanged, tt.unchanged)
+		}
+	}
+}
