@@ -163,20 +163,30 @@ func TestJPEGQuality(t *testing.T) {
 	}
 	previous := source.Len()
 	for _, tt := range []struct {
-		query string
-		want  int
+		query   string
+		quality float64
+		encoder int
 	}{
-		{"quality=1", 99},
-		{"quality=%39%30", 10},
-		{"quality=100", 1},
+		{"quality=100", 100, 100},
+		{"quality=%39%30", 90, 90},
+		{"quality=49.5", 49.5, 50},
+		{"quality=10", 10, 10},
+		{"quality=1", 1, 1},
+		{"quality=0%2E1", 0.1, 1},
 	} {
 		transform, err := parseTransform(tt.query)
-		if err != nil || transform.quality != tt.want {
-			t.Fatalf("%s: got quality %d, error %v; want %d", tt.query, transform.quality, err, tt.want)
+		if err != nil || transform.quality != tt.quality || transform.encoderQuality() != tt.encoder {
+			t.Fatalf("%s: got quality %g, encoder %d, error %v", tt.query, transform.quality, transform.encoderQuality(), err)
 		}
 		data, contentType, err := transformImage(bytes.NewReader(source.Bytes()), transform)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if tt.quality == 100 {
+			if contentType != "image/jpeg" || !bytes.Equal(data, source.Bytes()) {
+				t.Fatal("quality=100 changed the original JPEG")
+			}
+			continue
 		}
 		if contentType != "image/jpeg" || len(data) >= previous {
 			t.Fatalf("%s: got %s, %d bytes, want JPEG smaller than %d", tt.query, contentType, len(data), previous)
@@ -186,6 +196,26 @@ func TestJPEGQuality(t *testing.T) {
 			t.Fatalf("%s: invalid JPEG or dimensions: %v", tt.query, err)
 		}
 		previous = len(data)
+	}
+}
+
+func TestPixelatePreservesAlpha(t *testing.T) {
+	// A padded canvas may start at a negative coordinate and end mid-block.
+	img := image.NewNRGBA(image.Rect(-2, 0, 2, 1))
+	img.SetNRGBA(-2, 0, color.NRGBA{R: 255, A: 255})
+	img.SetNRGBA(-1, 0, color.NRGBA{B: 255, A: 85})
+	img.SetNRGBA(0, 0, color.NRGBA{G: 255})
+	img.SetNRGBA(1, 0, color.NRGBA{G: 255, A: 255})
+	pixelate(img, 3)
+	for i, want := range []color.NRGBA{
+		{R: 191, B: 63, A: 255},
+		{R: 191, B: 63, A: 85},
+		{R: 191, B: 63, A: 0},
+		{G: 255, A: 255},
+	} {
+		if got := img.NRGBAAt(i-2, 0); got != want {
+			t.Errorf("pixel %d: got %v, want %v", i-2, got, want)
+		}
 	}
 }
 
@@ -250,7 +280,10 @@ func TestServeObject(t *testing.T) {
 		{"/pic.png?quality=0", 400, false},
 		{"/pic.png?quality=-1", 400, false},
 		{"/pic.png?quality=101", 400, false},
-		{"/pic.png?quality=9.5", 400, false},
+		{"/pic.png?quality=100.1", 400, false},
+		{"/pic.png?quality=NaN", 400, false},
+		{"/pic.png?quality=Inf", 400, false},
+		{"/pic.png?quality=100.0", 200, true},
 		{"/pic.png?quality=bad", 400, false},
 		{"/pic.png?quality=90&BGw=8192", 422, false},
 		{"/notes.txt?quality=90", 415, false},
@@ -277,9 +310,12 @@ func TestServeObject(t *testing.T) {
 		lossy bool
 	}{
 		{"file=webp", 0, false},
+		{"file=webp&quality=100", 0, false},
 		{"file=webp&BGc=white&BGl=150", 100, false},
 		{"BGc=white&BGl=150&file=webp", 100, false},
 		{"quality=90", 0, true},
+		{"quality=9.5", 0, true},
+		{"quality=0.1", 0, true},
 		{"quality=90&BGc=white&BGl=150&file=webp", 100, true},
 		{"file=webp&BGc=white&BGl=150&quality=90", 100, true},
 	} {
@@ -289,7 +325,7 @@ func TestServeObject(t *testing.T) {
 			if w.Code != 200 || w.Header().Get("Content-Type") != "image/webp" {
 				t.Fatalf("status %d, content type %q", w.Code, w.Header().Get("Content-Type"))
 			}
-			if tt.query == "quality=90" && w.Body.Len() >= len(source) {
+			if tt.lossy && tt.left == 0 && w.Body.Len() >= len(source) {
 				t.Errorf("got %d bytes, want fewer than %d", w.Body.Len(), len(source))
 			}
 			img, format, err := image.Decode(w.Body)

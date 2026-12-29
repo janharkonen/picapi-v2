@@ -69,7 +69,7 @@ func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	}
 	defer obj.Body.Close()
 
-	if len(transform.ops) > 0 || transform.webp || transform.quality != 0 {
+	if transform.needsTransform() {
 		serveTransformed(c, key, obj.Body, transform)
 		return
 	}

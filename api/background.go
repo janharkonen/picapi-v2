@@ -54,7 +54,23 @@ type bgOp struct {
 type imageTransform struct {
 	ops     []bgOp
 	webp    bool
-	quality int // encoder quality, or zero if no quality reduction was requested
+	quality float64 // retained quality percentage, or zero if omitted
+}
+
+func (t imageTransform) lossy() bool {
+	return t.quality > 0 && t.quality < 100
+}
+
+func (t imageTransform) needsTransform() bool {
+	return len(t.ops) > 0 || t.webp || t.lossy()
+}
+
+func (t imageTransform) encoderQuality() int {
+	if t.quality == 0 {
+		return defaultJPEGQuality
+	}
+	// Both encoders take whole numbers; zero would select WebP's default.
+	return max(1, int(math.Round(t.quality)))
 }
 
 // parseTransform reads BG* parameters in URL order. Format and quality apply
@@ -70,12 +86,11 @@ func parseTransform(rawQuery string) (imageTransform, error) {
 			if err != nil {
 				return imageTransform{}, errors.New("invalid quality encoding")
 			}
-			reduction, err := strconv.ParseUint(value, 10, 8)
-			if err != nil || reduction < 1 || reduction > 100 {
-				return imageTransform{}, errors.New("quality must be an integer from 1 to 100")
+			quality, err := strconv.ParseFloat(value, 64)
+			if err != nil || !(quality > 0 && quality <= 100) {
+				return imageTransform{}, errors.New("quality must be a percentage above 0 and at most 100")
 			}
-			// The URL specifies quality lost, while encoders take quality retained.
-			transform.quality = max(1, 100-int(reduction))
+			transform.quality = quality
 		case "file":
 			value, err := url.QueryUnescape(value)
 			if err != nil || value != "webp" {
@@ -184,6 +199,9 @@ func transformImage(r io.Reader, transform imageTransform) ([]byte, string, erro
 	if err != nil {
 		return nil, "", errUnsupported
 	}
+	if !transform.needsTransform() {
+		return data, "image/" + format, nil
+	}
 	if err := checkSize(config.Width, config.Height); err != nil {
 		return nil, "", err
 	}
@@ -208,35 +226,78 @@ func transformImage(r io.Reader, transform imageTransform) ([]byte, string, erro
 		return nil, "", err
 	}
 	// Don't increase transfer size when compression is the only change.
-	if transform.quality != 0 && len(transform.ops) == 0 && !transform.webp && len(encoded) >= len(data) {
+	if len(transform.ops) == 0 && !transform.webp && len(encoded) >= len(data) {
 		return data, "image/" + format, nil
 	}
 	return encoded, contentType, nil
+}
+
+// lossyPixels supplies packed pixels with straight alpha for WebP and pixelation.
+func lossyPixels(src image.Image, quality float64) *image.NRGBA {
+	pixels, ok := src.(*image.NRGBA)
+	if !ok {
+		b := src.Bounds()
+		pixels = image.NewNRGBA(b)
+		draw.Draw(pixels, b, src, b.Min, draw.Src)
+	}
+	if quality < 1 {
+		// Below the encoder minimum, reduce detail instead. Cap before
+		// converting to int since even tiny positive percentages are valid.
+		side := int(min(float64(maxSide), math.Round(1/quality)))
+		if side > 1 {
+			pixelate(pixels, side)
+		}
+	}
+	return pixels
+}
+
+// Average each block's visible color while keeping every pixel's original alpha.
+func pixelate(img *image.NRGBA, side int) {
+	bounds := img.Bounds()
+	for top := bounds.Min.Y; top < bounds.Max.Y; top += side {
+		for left := bounds.Min.X; left < bounds.Max.X; left += side {
+			right, bottom := min(left+side, bounds.Max.X), min(top+side, bounds.Max.Y)
+			var r, g, b, weight uint64
+			for y := top; y < bottom; y++ {
+				for x := left; x < right; x++ {
+					c := img.NRGBAAt(x, y)
+					a := uint64(c.A)
+					r += uint64(c.R) * a
+					g += uint64(c.G) * a
+					b += uint64(c.B) * a
+					weight += a
+				}
+			}
+			if weight == 0 {
+				continue
+			}
+			c := color.NRGBA{R: uint8(r / weight), G: uint8(g / weight), B: uint8(b / weight)}
+			for y := top; y < bottom; y++ {
+				for x := left; x < right; x++ {
+					c.A = img.NRGBAAt(x, y).A
+					img.SetNRGBA(x, y, c)
+				}
+			}
+		}
+	}
 }
 
 func encodeImage(dst image.Image, format string, transform imageTransform) ([]byte, string, error) {
 	var out bytes.Buffer
 	switch {
 	case format == "jpeg" && !transform.webp:
-		quality := transform.quality
-		if quality == 0 {
-			quality = defaultJPEGQuality
+		if transform.quality > 0 && transform.quality < 1 {
+			dst = lossyPixels(dst, transform.quality)
 		}
-		err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: quality})
+		err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: transform.encoderQuality()})
 		return out.Bytes(), "image/jpeg", err
-	case transform.quality != 0:
+	case transform.lossy():
 		// Lossy WebP stores each dimension directly, not minus one.
-		b := dst.Bounds()
-		if b.Dx() >= maxWebPSide || b.Dy() >= maxWebPSide {
+		if b := dst.Bounds(); b.Dx() >= maxWebPSide || b.Dy() >= maxWebPSide {
 			return nil, "", errTooLarge
 		}
-		// Supply packed pixels with straight alpha, including for padded canvases.
-		pixels, ok := dst.(*image.NRGBA)
-		if !ok {
-			pixels = image.NewNRGBA(b)
-			draw.Draw(pixels, b, dst, b.Min, draw.Src)
-		}
-		err := webp.Encode(&out, pixels, webp.Options{Quality: transform.quality})
+		pixels := lossyPixels(dst, transform.quality)
+		err := webp.Encode(&out, pixels, webp.Options{Quality: transform.encoderQuality()})
 		return out.Bytes(), "image/webp", err
 	case transform.webp:
 		if b := dst.Bounds(); b.Dx() > maxWebPSide || b.Dy() > maxWebPSide {
