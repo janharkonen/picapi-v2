@@ -254,10 +254,10 @@ func TestServeObject(t *testing.T) {
 		{"/pic.png?quality=bad", 400, false},
 		{"/pic.png?quality=90&BGw=8192", 422, false},
 		{"/notes.txt?quality=90", 415, false},
-		{"/pic.png?transform_file_type=", 400, false},
-		{"/pic.png?transform_file_type=png", 400, false},
-		{"/pic.png?BGw=8200&transform_file_type=webp", 422, false},
-		{"/notes.txt?transform_file_type=webp", 415, false},
+		{"/pic.png?file=", 400, false},
+		{"/pic.png?file=png", 400, false},
+		{"/pic.png?BGw=8200&file=webp", 422, false},
+		{"/notes.txt?file=webp", 415, false},
 		{"/notes.txt?BG=115", 415, false},
 		{"/missing.png?BG=115", 404, false},
 	} {
@@ -276,12 +276,12 @@ func TestServeObject(t *testing.T) {
 		left  int
 		lossy bool
 	}{
-		{"transform_file_type=webp", 0, false},
-		{"transform_file_type=webp&BGc=white&BGl=150", 100, false},
-		{"BGc=white&BGl=150&transform_file_type=webp", 100, false},
+		{"file=webp", 0, false},
+		{"file=webp&BGc=white&BGl=150", 100, false},
+		{"BGc=white&BGl=150&file=webp", 100, false},
 		{"quality=90", 0, true},
-		{"quality=90&BGc=white&BGl=150&transform_file_type=webp", 100, true},
-		{"transform_file_type=webp&BGc=white&BGl=150&quality=90", 100, true},
+		{"quality=90&BGc=white&BGl=150&file=webp", 100, true},
+		{"file=webp&BGc=white&BGl=150&quality=90", 100, true},
 	} {
 		t.Run(tt.query, func(t *testing.T) {
 			w := httptest.NewRecorder()

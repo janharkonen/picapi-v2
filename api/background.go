@@ -76,10 +76,10 @@ func parseTransform(rawQuery string) (imageTransform, error) {
 			}
 			// The URL specifies quality lost, while encoders take quality retained.
 			transform.quality = max(1, 100-int(reduction))
-		case "transform_file_type":
+		case "file":
 			value, err := url.QueryUnescape(value)
 			if err != nil || value != "webp" {
-				return imageTransform{}, errors.New("transform_file_type must be webp")
+				return imageTransform{}, errors.New("file must be webp")
 			}
 			transform.webp = true
 		case "BGc":
