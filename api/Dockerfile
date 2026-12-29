@@ -4,7 +4,7 @@ WORKDIR /src
 COPY api/go.mod api/go.sum ./
 RUN go mod download
 COPY api/ .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /picapi .
+RUN CGO_ENABLED=0 go build -tags nodynamic -trimpath -ldflags="-s -w" -o /picapi .
 
 FROM scratch
 # CA certificates are needed for HTTPS requests to the bucket.

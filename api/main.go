@@ -1,6 +1,6 @@
 // Command picapi serves objects from an S3-compatible bucket over HTTP.
 // Every request is fetched from the bucket and streamed to the client;
-// nothing is cached. URL parameters can expand, crop or convert images.
+// nothing is cached. URL parameters can expand, crop, compress or convert images.
 package main
 
 import (
@@ -39,7 +39,7 @@ func main() {
 }
 
 // serveObject streams the object named by the request path from the bucket, or
-// sends a transformed image if the URL requests a canvas or format change.
+// sends a transformed image if the URL requests a canvas, quality or format change.
 func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	key := strings.TrimPrefix(c.Param("key"), "/")
 	if key == "" {
@@ -69,7 +69,7 @@ func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	}
 	defer obj.Body.Close()
 
-	if len(transform.ops) > 0 || transform.webp {
+	if len(transform.ops) > 0 || transform.webp || transform.quality != 0 {
 		serveTransformed(c, key, obj.Body, transform)
 		return
 	}

@@ -151,10 +151,62 @@ func TestJPEGOrientation(t *testing.T) {
 	}
 }
 
+func TestJPEGQuality(t *testing.T) {
+	// Fine detail makes the difference between quality settings measurable.
+	img := image.NewGray(image.Rect(0, 0, 320, 180))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * (i/320 + 1))
+	}
+	var source bytes.Buffer
+	if err := jpeg.Encode(&source, img, &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatal(err)
+	}
+	previous := source.Len()
+	for _, tt := range []struct {
+		query string
+		want  int
+	}{
+		{"quality=1", 99},
+		{"quality=%39%30", 10},
+		{"quality=100", 1},
+	} {
+		transform, err := parseTransform(tt.query)
+		if err != nil || transform.quality != tt.want {
+			t.Fatalf("%s: got quality %d, error %v; want %d", tt.query, transform.quality, err, tt.want)
+		}
+		data, contentType, err := transformImage(bytes.NewReader(source.Bytes()), transform)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contentType != "image/jpeg" || len(data) >= previous {
+			t.Fatalf("%s: got %s, %d bytes, want JPEG smaller than %d", tt.query, contentType, len(data), previous)
+		}
+		decoded, err := jpeg.Decode(bytes.NewReader(data))
+		if err != nil || decoded.Bounds() != img.Bounds() {
+			t.Fatalf("%s: invalid JPEG or dimensions: %v", tt.query, err)
+		}
+		previous = len(data)
+	}
+}
+
+func TestQualityKeepsSmallerOriginal(t *testing.T) {
+	source := encodePNG(t, image.NewNRGBA(image.Rect(0, 0, 1, 1)))
+	data, contentType, err := transformImage(bytes.NewReader(source), imageTransform{quality: 90})
+	if err != nil || contentType != "image/png" || !bytes.Equal(data, source) {
+		t.Fatalf("expected original PNG (%d bytes), got %s (%d bytes), error %v", len(source), contentType, len(data), err)
+	}
+}
+
 func TestServeObject(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pic := testImage()
 	pic.Set(0, 0, color.Transparent)
+	// Add enough detail for lossy compression to beat the two-color PNG.
+	for y := 50; y < 100; y++ {
+		for x := range 200 {
+			pic.SetRGBA(x, y, color.RGBA{uint8(x * y), uint8(x + y), uint8(y), 255})
+		}
+	}
 	source := encodePNG(t, pic)
 	bucket := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -194,6 +246,14 @@ func TestServeObject(t *testing.T) {
 		{"/pic.png?BGw=Inf", 400, false},
 		{"/pic.png?BG=abc", 400, false},
 		{"/pic.png?BG=10000", 422, false},
+		{"/missing.png?quality=", 400, false},
+		{"/pic.png?quality=0", 400, false},
+		{"/pic.png?quality=-1", 400, false},
+		{"/pic.png?quality=101", 400, false},
+		{"/pic.png?quality=9.5", 400, false},
+		{"/pic.png?quality=bad", 400, false},
+		{"/pic.png?quality=90&BGw=8192", 422, false},
+		{"/notes.txt?quality=90", 415, false},
 		{"/pic.png?transform_file_type=", 400, false},
 		{"/pic.png?transform_file_type=png", 400, false},
 		{"/pic.png?BGw=8200&transform_file_type=webp", 422, false},
@@ -214,16 +274,23 @@ func TestServeObject(t *testing.T) {
 	for _, tt := range []struct {
 		query string
 		left  int
+		lossy bool
 	}{
-		{"transform_file_type=webp", 0},
-		{"transform_file_type=webp&BGc=white&BGl=150", 100},
-		{"BGc=white&BGl=150&transform_file_type=webp", 100},
+		{"transform_file_type=webp", 0, false},
+		{"transform_file_type=webp&BGc=white&BGl=150", 100, false},
+		{"BGc=white&BGl=150&transform_file_type=webp", 100, false},
+		{"quality=90", 0, true},
+		{"quality=90&BGc=white&BGl=150&transform_file_type=webp", 100, true},
+		{"transform_file_type=webp&BGc=white&BGl=150&quality=90", 100, true},
 	} {
 		t.Run(tt.query, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, httptest.NewRequest("GET", "/pic.png?"+tt.query, nil))
 			if w.Code != 200 || w.Header().Get("Content-Type") != "image/webp" {
 				t.Fatalf("status %d, content type %q", w.Code, w.Header().Get("Content-Type"))
+			}
+			if tt.query == "quality=90" && w.Body.Len() >= len(source) {
+				t.Errorf("got %d bytes, want fewer than %d", w.Body.Len(), len(source))
 			}
 			img, format, err := image.Decode(w.Body)
 			if err != nil {
@@ -232,11 +299,17 @@ func TestServeObject(t *testing.T) {
 			if format != "webp" || img.Bounds().Size() != image.Pt(200+tt.left, 100) {
 				t.Fatalf("got %s %v, want WebP %dx100", format, img.Bounds().Size(), 200+tt.left)
 			}
-			if tt.left > 0 && color.RGBAModel.Convert(img.At(0, 0)) != white {
-				t.Error("missing white padding")
-			}
 			if _, _, _, a := img.At(tt.left, 0).RGBA(); a != 0 {
 				t.Error("transparency lost")
+			}
+			if tt.lossy {
+				if _, ok := img.(*image.NYCbCrA); !ok {
+					t.Errorf("expected lossy WebP with alpha, got %T", img)
+				}
+				return
+			}
+			if tt.left > 0 && color.RGBAModel.Convert(img.At(0, 0)) != white {
+				t.Error("missing white padding")
 			}
 			if color.RGBAModel.Convert(img.At(tt.left+1, 0)) != red {
 				t.Error("source pixel changed")

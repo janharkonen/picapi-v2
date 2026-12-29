@@ -18,17 +18,18 @@ import (
 	"strings"
 
 	"github.com/HugoSmits86/nativewebp"
+	"github.com/gen2brain/webp"
 	_ "golang.org/x/image/webp"
 )
 
 const (
-	maxBGParams    = 20
-	maxPercent     = 10_000
-	maxPixels      = 50_000_000 // source and result; about 200 MB as RGBA
-	maxSide        = 65_535     // JPEG limit
-	maxWebPSide    = 1 << 14    // lossless WebP stores each dimension minus one in 14 bits
-	maxSourceBytes = 50 << 20
-	jpegQuality    = 90
+	maxBGParams        = 20
+	maxPercent         = 10_000
+	maxPixels          = 50_000_000 // source and result; about 200 MB as RGBA
+	maxSide            = 65_535     // JPEG limit
+	maxWebPSide        = 1 << 14    // lossless WebP stores each dimension minus one in 14 bits
+	maxSourceBytes     = 50 << 20
+	defaultJPEGQuality = 90
 )
 
 var (
@@ -51,18 +52,30 @@ type bgOp struct {
 }
 
 type imageTransform struct {
-	ops  []bgOp
-	webp bool
+	ops     []bgOp
+	webp    bool
+	quality int // encoder quality, or zero if no quality reduction was requested
 }
 
-// parseTransform reads BG* parameters in URL order. The output format applies
-// after all canvas operations, regardless of its position in the query.
+// parseTransform reads BG* parameters in URL order. Format and quality apply
+// after all canvas operations, regardless of their position in the query.
 func parseTransform(rawQuery string) (imageTransform, error) {
 	var transform imageTransform
 	background := defaultBackground
 	for _, pair := range strings.Split(rawQuery, "&") {
 		name, value, _ := strings.Cut(pair, "=")
 		switch name {
+		case "quality":
+			value, err := url.QueryUnescape(value)
+			if err != nil {
+				return imageTransform{}, errors.New("invalid quality encoding")
+			}
+			reduction, err := strconv.ParseUint(value, 10, 8)
+			if err != nil || reduction < 1 || reduction > 100 {
+				return imageTransform{}, errors.New("quality must be an integer from 1 to 100")
+			}
+			// The URL specifies quality lost, while encoders take quality retained.
+			transform.quality = max(1, 100-int(reduction))
 		case "transform_file_type":
 			value, err := url.QueryUnescape(value)
 			if err != nil || value != "webp" {
@@ -158,8 +171,7 @@ func drawBackground(src image.Image, ops []bgOp) (image.Image, error) {
 	return dst, nil
 }
 
-// transformImage decodes an image, applies canvas operations and encodes the
-// result. Unless WebP is requested, JPEG stays JPEG and other formats become PNG.
+// transformImage decodes an image, applies canvas operations and encodes the result.
 func transformImage(r io.Reader, transform imageTransform) ([]byte, string, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxSourceBytes+1))
 	if err != nil {
@@ -191,21 +203,52 @@ func transformImage(r io.Reader, transform imageTransform) ([]byte, string, erro
 		}
 	}
 
+	encoded, contentType, err := encodeImage(dst, format, transform)
+	if err != nil {
+		return nil, "", err
+	}
+	// Don't increase transfer size when compression is the only change.
+	if transform.quality != 0 && len(transform.ops) == 0 && !transform.webp && len(encoded) >= len(data) {
+		return data, "image/" + format, nil
+	}
+	return encoded, contentType, nil
+}
+
+func encodeImage(dst image.Image, format string, transform imageTransform) ([]byte, string, error) {
 	var out bytes.Buffer
-	if transform.webp {
+	switch {
+	case format == "jpeg" && !transform.webp:
+		quality := transform.quality
+		if quality == 0 {
+			quality = defaultJPEGQuality
+		}
+		err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: quality})
+		return out.Bytes(), "image/jpeg", err
+	case transform.quality != 0:
+		// Lossy WebP stores each dimension directly, not minus one.
+		b := dst.Bounds()
+		if b.Dx() >= maxWebPSide || b.Dy() >= maxWebPSide {
+			return nil, "", errTooLarge
+		}
+		// Supply packed pixels with straight alpha, including for padded canvases.
+		pixels, ok := dst.(*image.NRGBA)
+		if !ok {
+			pixels = image.NewNRGBA(b)
+			draw.Draw(pixels, b, dst, b.Min, draw.Src)
+		}
+		err := webp.Encode(&out, pixels, webp.Options{Quality: transform.quality})
+		return out.Bytes(), "image/webp", err
+	case transform.webp:
 		if b := dst.Bounds(); b.Dx() > maxWebPSide || b.Dy() > maxWebPSide {
 			return nil, "", errTooLarge
 		}
-		err = nativewebp.Encode(&out, dst, &nativewebp.Options{CompressionLevel: nativewebp.BestSpeed})
+		err := nativewebp.Encode(&out, dst, &nativewebp.Options{CompressionLevel: nativewebp.BestSpeed})
 		return out.Bytes(), "image/webp", err
+	default:
+		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+		err := encoder.Encode(&out, dst)
+		return out.Bytes(), "image/png", err
 	}
-	if format == "jpeg" {
-		err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: jpegQuality})
-		return out.Bytes(), "image/jpeg", err
-	}
-	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-	err = encoder.Encode(&out, dst)
-	return out.Bytes(), "image/png", err
 }
 
 // orient turns src upright according to an EXIF orientation value.
