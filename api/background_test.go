@@ -71,11 +71,11 @@ func TestBackground(t *testing.T) {
 		{"BG=0.0001", 1, 1, nil},
 	} {
 		t.Run(tt.query, func(t *testing.T) {
-			ops, err := parseBackground(tt.query)
+			transform, err := parseTransform(tt.query)
 			if err != nil {
 				t.Fatal(err)
 			}
-			data, contentType, err := transformImage(bytes.NewReader(source), ops)
+			data, contentType, err := transformImage(bytes.NewReader(source), transform)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,7 +100,7 @@ func TestBackground(t *testing.T) {
 
 func TestTransparencyIsKept(t *testing.T) {
 	data, _, err := transformImage(bytes.NewReader(encodePNG(t, image.NewNRGBA(image.Rect(0, 0, 10, 10)))),
-		[]bgOp{{"BGl", 200, white}})
+		imageTransform{ops: []bgOp{{"BGl", 200, white}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestJPEGOrientation(t *testing.T) {
 	source = append(source, exif...)
 	source = append(source, buf.Bytes()[2:]...)
 
-	data, contentType, err := transformImage(bytes.NewReader(source), []bgOp{{"BGt", 150, white}})
+	data, contentType, err := transformImage(bytes.NewReader(source), imageTransform{ops: []bgOp{{"BGt", 150, white}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,9 @@ func TestJPEGOrientation(t *testing.T) {
 
 func TestServeObject(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	source := encodePNG(t, testImage())
+	pic := testImage()
+	pic.Set(0, 0, color.Transparent)
+	source := encodePNG(t, pic)
 	bucket := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/bucket/pic.png":
@@ -192,6 +194,10 @@ func TestServeObject(t *testing.T) {
 		{"/pic.png?BGw=Inf", 400, false},
 		{"/pic.png?BG=abc", 400, false},
 		{"/pic.png?BG=10000", 422, false},
+		{"/pic.png?transform_file_type=", 400, false},
+		{"/pic.png?transform_file_type=png", 400, false},
+		{"/pic.png?BGw=8200&transform_file_type=webp", 422, false},
+		{"/notes.txt?transform_file_type=webp", 415, false},
 		{"/notes.txt?BG=115", 415, false},
 		{"/missing.png?BG=115", 404, false},
 	} {
@@ -203,5 +209,38 @@ func TestServeObject(t *testing.T) {
 		if w.Code == 200 && bytes.Equal(w.Body.Bytes(), source) != tt.unchanged {
 			t.Errorf("%s: unchanged = %v, want %v", tt.url, !tt.unchanged, tt.unchanged)
 		}
+	}
+
+	for _, tt := range []struct {
+		query string
+		left  int
+	}{
+		{"transform_file_type=webp", 0},
+		{"transform_file_type=webp&BGc=white&BGl=150", 100},
+		{"BGc=white&BGl=150&transform_file_type=webp", 100},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest("GET", "/pic.png?"+tt.query, nil))
+			if w.Code != 200 || w.Header().Get("Content-Type") != "image/webp" {
+				t.Fatalf("status %d, content type %q", w.Code, w.Header().Get("Content-Type"))
+			}
+			img, format, err := image.Decode(w.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if format != "webp" || img.Bounds().Size() != image.Pt(200+tt.left, 100) {
+				t.Fatalf("got %s %v, want WebP %dx100", format, img.Bounds().Size(), 200+tt.left)
+			}
+			if tt.left > 0 && color.RGBAModel.Convert(img.At(0, 0)) != white {
+				t.Error("missing white padding")
+			}
+			if _, _, _, a := img.At(tt.left, 0).RGBA(); a != 0 {
+				t.Error("transparency lost")
+			}
+			if color.RGBAModel.Convert(img.At(tt.left+1, 0)) != red {
+				t.Error("source pixel changed")
+			}
+		})
 	}
 }

@@ -1,6 +1,6 @@
 // Command picapi serves objects from an S3-compatible bucket over HTTP.
 // Every request is fetched from the bucket and streamed to the client;
-// nothing is cached. BG* URL parameters expand or crop images on the way.
+// nothing is cached. URL parameters can expand, crop or convert images.
 package main
 
 import (
@@ -39,14 +39,14 @@ func main() {
 }
 
 // serveObject streams the object named by the request path from the bucket, or
-// sends a transformed image if the URL has BG* parameters.
+// sends a transformed image if the URL requests a canvas or format change.
 func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	key := strings.TrimPrefix(c.Param("key"), "/")
 	if key == "" {
 		c.String(http.StatusNotFound, "not found")
 		return
 	}
-	ops, err := parseBackground(c.Request.URL.RawQuery)
+	transform, err := parseTransform(c.Request.URL.RawQuery)
 	if err != nil {
 		c.String(http.StatusBadRequest, err.Error())
 		return
@@ -69,8 +69,8 @@ func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	}
 	defer obj.Body.Close()
 
-	if len(ops) > 0 {
-		serveTransformed(c, key, obj.Body, ops)
+	if len(transform.ops) > 0 || transform.webp {
+		serveTransformed(c, key, obj.Body, transform)
 		return
 	}
 
@@ -89,9 +89,9 @@ func serveObject(c *gin.Context, client *s3.Client, bucket string) {
 	c.DataFromReader(http.StatusOK, length, aws.ToString(obj.ContentType), obj.Body, headers)
 }
 
-// serveTransformed applies ops to the image in body and sends the result.
-func serveTransformed(c *gin.Context, key string, body io.Reader, ops []bgOp) {
-	data, contentType, err := transformImage(body, ops)
+// serveTransformed applies the requested changes to the image and sends the result.
+func serveTransformed(c *gin.Context, key string, body io.Reader, transform imageTransform) {
+	data, contentType, err := transformImage(body, transform)
 	switch {
 	case err == nil:
 		c.Data(http.StatusOK, contentType, data)

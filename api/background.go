@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/HugoSmits86/nativewebp"
 	_ "golang.org/x/image/webp"
 )
 
@@ -25,6 +26,7 @@ const (
 	maxPercent     = 10_000
 	maxPixels      = 50_000_000 // source and result; about 200 MB as RGBA
 	maxSide        = 65_535     // JPEG limit
+	maxWebPSide    = 1 << 14    // lossless WebP stores each dimension minus one in 14 bits
 	maxSourceBytes = 50 << 20
 	jpegQuality    = 90
 )
@@ -48,14 +50,25 @@ type bgOp struct {
 	color   color.RGBA // fills any area the canvas gains
 }
 
-// parseBackground reads the BG* parameters in URL order. BGc sets the color for
-// the parameters that follow it. Parameters other than BG* are ignored.
-func parseBackground(rawQuery string) ([]bgOp, error) {
-	var ops []bgOp
+type imageTransform struct {
+	ops  []bgOp
+	webp bool
+}
+
+// parseTransform reads BG* parameters in URL order. The output format applies
+// after all canvas operations, regardless of its position in the query.
+func parseTransform(rawQuery string) (imageTransform, error) {
+	var transform imageTransform
 	background := defaultBackground
 	for _, pair := range strings.Split(rawQuery, "&") {
 		name, value, _ := strings.Cut(pair, "=")
 		switch name {
+		case "transform_file_type":
+			value, err := url.QueryUnescape(value)
+			if err != nil || value != "webp" {
+				return imageTransform{}, errors.New("transform_file_type must be webp")
+			}
+			transform.webp = true
 		case "BGc":
 			c, ok := backgrounds[value]
 			if !ok {
@@ -65,19 +78,19 @@ func parseBackground(rawQuery string) ([]bgOp, error) {
 		case "BG", "BGw", "BGh", "BGl", "BGr", "BGt", "BGb":
 			value, err := url.QueryUnescape(value)
 			if err != nil {
-				return nil, fmt.Errorf("%s is not a valid percentage", name)
+				return imageTransform{}, fmt.Errorf("%s is not a valid percentage", name)
 			}
 			percent, err := strconv.ParseFloat(value, 64)
 			if err != nil || !(percent > 0 && percent <= maxPercent) {
-				return nil, fmt.Errorf("%s must be a percentage above 0 and at most %d, e.g. %s=115", name, maxPercent, name)
+				return imageTransform{}, fmt.Errorf("%s must be a percentage above 0 and at most %d, e.g. %s=115", name, maxPercent, name)
 			}
-			if len(ops) == maxBGParams {
-				return nil, fmt.Errorf("at most %d BG parameters are allowed", maxBGParams)
+			if len(transform.ops) == maxBGParams {
+				return imageTransform{}, fmt.Errorf("at most %d BG parameters are allowed", maxBGParams)
 			}
-			ops = append(ops, bgOp{name, percent, background})
+			transform.ops = append(transform.ops, bgOp{name, percent, background})
 		}
 	}
-	return ops, nil
+	return transform, nil
 }
 
 // apply returns the canvas r after the operation.
@@ -145,9 +158,9 @@ func drawBackground(src image.Image, ops []bgOp) (image.Image, error) {
 	return dst, nil
 }
 
-// transformImage decodes an image, applies ops and encodes the result. JPEG
-// stays JPEG; all other formats become PNG. It returns the new content type.
-func transformImage(r io.Reader, ops []bgOp) ([]byte, string, error) {
+// transformImage decodes an image, applies canvas operations and encodes the
+// result. Unless WebP is requested, JPEG stays JPEG and other formats become PNG.
+func transformImage(r io.Reader, transform imageTransform) ([]byte, string, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxSourceBytes+1))
 	if err != nil {
 		return nil, "", fmt.Errorf("read image: %w", err)
@@ -170,12 +183,22 @@ func transformImage(r io.Reader, ops []bgOp) ([]byte, string, error) {
 		// Encoding drops the EXIF data, so the rotation in it is applied here.
 		src = orient(src, jpegOrientation(data))
 	}
-	dst, err := drawBackground(src, ops)
-	if err != nil {
-		return nil, "", err
+	dst := src
+	if len(transform.ops) > 0 {
+		dst, err = drawBackground(src, transform.ops)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 
 	var out bytes.Buffer
+	if transform.webp {
+		if b := dst.Bounds(); b.Dx() > maxWebPSide || b.Dy() > maxWebPSide {
+			return nil, "", errTooLarge
+		}
+		err = nativewebp.Encode(&out, dst, &nativewebp.Options{CompressionLevel: nativewebp.BestSpeed})
+		return out.Bytes(), "image/webp", err
+	}
 	if format == "jpeg" {
 		err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: jpegQuality})
 		return out.Bytes(), "image/jpeg", err
