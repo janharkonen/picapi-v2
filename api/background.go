@@ -55,6 +55,7 @@ type imageTransform struct {
 	ops     []bgOp
 	webp    bool
 	quality float64 // retained quality percentage, or zero if omitted
+	sizeCap int     // target maximum response size in bytes, or zero if omitted
 }
 
 func (t imageTransform) lossy() bool {
@@ -62,7 +63,7 @@ func (t imageTransform) lossy() bool {
 }
 
 func (t imageTransform) needsTransform() bool {
-	return len(t.ops) > 0 || t.webp || t.lossy()
+	return len(t.ops) > 0 || t.webp || t.lossy() || t.sizeCap > 0
 }
 
 func (t imageTransform) encoderQuality() int {
@@ -91,6 +92,12 @@ func parseTransform(rawQuery string) (imageTransform, error) {
 				return imageTransform{}, errors.New("quality must be a percentage above 0 and at most 100")
 			}
 			transform.quality = quality
+		case "sizecap":
+			kilobytes, err := strconv.Atoi(value)
+			if err != nil || kilobytes < 1 {
+				return imageTransform{}, errors.New("sizecap must be a whole number of kilobytes, at least 1")
+			}
+			transform.sizeCap = kilobytes * 1000
 		case "file":
 			value, err := url.QueryUnescape(value)
 			if err != nil || value != "webp" {
@@ -199,7 +206,8 @@ func transformImage(r io.Reader, transform imageTransform) ([]byte, string, erro
 	if err != nil {
 		return nil, "", errUnsupported
 	}
-	if !transform.needsTransform() {
+	onlySizeCap := len(transform.ops) == 0 && !transform.webp && !transform.lossy()
+	if onlySizeCap && (transform.sizeCap == 0 || len(data) <= transform.sizeCap) {
 		return data, "image/" + format, nil
 	}
 	if err := checkSize(config.Width, config.Height); err != nil {
@@ -224,6 +232,18 @@ func transformImage(r io.Reader, transform imageTransform) ([]byte, string, erro
 	encoded, contentType, err := encodeImage(dst, format, transform)
 	if err != nil {
 		return nil, "", err
+	}
+	// Scale the quality down by how far the result is over the cap until it fits.
+	for transform.sizeCap > 0 && len(encoded) > transform.sizeCap && transform.encoderQuality() > 1 {
+		if contentType != "image/jpeg" && !transform.lossy() {
+			transform.quality = defaultJPEGQuality // switch from lossless to lossy WebP
+		} else {
+			transform.quality = float64(max(1, transform.encoderQuality()*transform.sizeCap/len(encoded)))
+		}
+		encoded, contentType, err = encodeImage(dst, format, transform)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	// Don't increase transfer size when compression is the only change.
 	if len(transform.ops) == 0 && !transform.webp && len(encoded) >= len(data) {

@@ -8,6 +8,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"image/png"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -227,6 +228,52 @@ func TestQualityKeepsSmallerOriginal(t *testing.T) {
 	}
 }
 
+func TestSizeCap(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 300, 300))
+	random := rand.New(rand.NewPCG(1, 2))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(i/1200/2 + random.IntN(60))
+		if i%4 == 3 {
+			img.Pix[i] = 255
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatal(err)
+	}
+	jpegSource, pngSource := buf.Bytes(), encodePNG(t, img)
+	for _, tt := range []struct {
+		source      []byte
+		query       string
+		contentType string
+		limit       int // bytes; zero if the cap cannot be met
+	}{
+		{jpegSource, "sizecap=20", "image/jpeg", 20_000},
+		{jpegSource, "sizecap=20&BG=110", "image/jpeg", 20_000},
+		{jpegSource, "sizecap=20&file=webp", "image/webp", 20_000},
+		{pngSource, "sizecap=20", "image/webp", 20_000},
+		{jpegSource, "sizecap=1", "image/jpeg", 0},
+	} {
+		transform, err := parseTransform(tt.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, contentType, err := transformImage(bytes.NewReader(tt.source), transform)
+		if err != nil || contentType != tt.contentType {
+			t.Fatalf("%s: content type %q, error %v", tt.query, contentType, err)
+		}
+		if tt.limit > 0 && (len(data) > tt.limit || len(data) < tt.limit/3) {
+			t.Errorf("%s: got %d bytes, want at most %d and not far below", tt.query, len(data), tt.limit)
+		}
+		if tt.limit == 0 {
+			lowest, _, err := transformImage(bytes.NewReader(tt.source), imageTransform{quality: 1})
+			if err != nil || !bytes.Equal(data, lowest) {
+				t.Errorf("%s: want the lowest quality, got %d bytes, error %v", tt.query, len(data), err)
+			}
+		}
+	}
+}
+
 func TestServeObject(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pic := testImage()
@@ -287,6 +334,10 @@ func TestServeObject(t *testing.T) {
 		{"/pic.png?quality=bad", 400, false},
 		{"/pic.png?quality=90&BGw=8192", 422, false},
 		{"/notes.txt?quality=90", 415, false},
+		{"/pic.png?sizecap=1200", 200, true},
+		{"/pic.png?sizecap=0", 400, false},
+		{"/pic.png?sizecap=-1", 400, false},
+		{"/pic.png?sizecap=bad", 400, false},
 		{"/pic.png?file=", 400, false},
 		{"/pic.png?file=png", 400, false},
 		{"/pic.png?BGw=8200&file=webp", 422, false},
